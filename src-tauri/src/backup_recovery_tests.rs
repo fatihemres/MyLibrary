@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::Value;
-use std::{cell::RefCell, process::Command};
+use std::{cell::RefCell, ffi::OsString, io, process::Command};
 
 thread_local! { static FAILURES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
 
@@ -256,39 +256,184 @@ fn partial_destination_write_never_leaves_a_final_filename() {
     assert!(!destination.exists(), "partial final ZIP remains");
 }
 
+fn fingerprint_file<I: IntoIterator<Item = io::Result<OsString>>>(
+    root: &Path,
+    path: &Path,
+    windows: bool,
+    contents: io::Result<Vec<u8>>,
+    fresh_names: impl FnOnce() -> io::Result<I>,
+) -> io::Result<Option<Vec<u8>>> {
+    let error = match contents {
+        Ok(bytes) => return Ok(Some(bytes)),
+        Err(error) => error,
+    };
+    let name = path.file_name().unwrap();
+    if !windows
+        || path.parent() != Some(root)
+        || error.kind() != io::ErrorKind::NotFound
+        || !(name.eq_ignore_ascii_case("library.sqlite3-shm.tmp")
+            || name.eq_ignore_ascii_case("library.sqlite3-wal.tmp"))
+    {
+        return Err(error);
+    }
+
+    // Windows can return a stale entry after child exit. Require a complete fresh listing.
+    let mut listed = false;
+    for entry in fresh_names()? {
+        listed |= entry?.eq_ignore_ascii_case(name);
+    }
+    if listed {
+        return Err(error);
+    }
+    Ok(None)
+}
+
 fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            // Windows may enumerate this already-deleted transient entry after child exit.
-            if path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .eq_ignore_ascii_case("library.sqlite3-shm.tmp")
-            {
-                continue;
-            }
+            let relative = path.strip_prefix(root).unwrap();
             if path.is_dir() {
-                out.insert(path.strip_prefix(root).unwrap().to_path_buf(), Vec::new());
+                out.insert(relative.to_path_buf(), Vec::new());
                 visit(root, &path, out);
+            } else if path.file_name().unwrap() == ".library.lock" {
+                out.insert(relative.to_path_buf(), Vec::new());
             } else {
-                out.insert(
-                    path.strip_prefix(root).unwrap().to_path_buf(),
-                    if path.file_name().unwrap() == ".library.lock" {
-                        Vec::new()
-                    } else {
-                        fs::read(&path).unwrap_or_else(|e| {
-                            panic!("Cannot fingerprint {}: {e}", path.display())
-                        })
-                    },
-                );
+                let bytes = fingerprint_file(root, &path, cfg!(windows), fs::read(&path), || {
+                    Ok(fs::read_dir(dir)?.map(|entry| entry.map(|entry| entry.file_name())))
+                })
+                .unwrap_or_else(|e| panic!("Cannot fingerprint {}: {e}", path.display()));
+                if let Some(bytes) = bytes {
+                    out.insert(relative.to_path_buf(), bytes);
+                }
             }
         }
     }
     let mut out = std::collections::BTreeMap::new();
     visit(root, root, &mut out);
     out
+}
+
+#[test]
+fn fingerprint_windows_live_root_temporary_entries_must_vanish() {
+    let root = Path::new("live");
+    for (name, listed_name) in [
+        ("LIBRARY.SQLITE3-WAL.tmp", "library.sqlite3-wal.tmp"),
+        ("library.sqlite3-shm.tmp", "LIBRARY.SQLITE3-SHM.TMP"),
+    ] {
+        let path = root.join(name);
+        let missing = || Err(io::ErrorKind::NotFound.into());
+        assert_eq!(
+            fingerprint_file(root, &path, true, missing(), || {
+                Ok([Ok(OsString::from("library.sqlite3"))])
+            })
+            .unwrap(),
+            None,
+            "{name}"
+        );
+        assert_eq!(
+            fingerprint_file(root, &path, true, missing(), || {
+                Ok([Ok(OsString::from(listed_name))])
+            })
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::NotFound,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn fingerprint_rejects_other_read_errors_and_ineligible_paths() {
+    use io::ErrorKind::{NotFound, PermissionDenied};
+
+    let root = Path::new("live");
+    for (name, windows, kind) in [
+        ("library.sqlite3-wal.tmp", true, PermissionDenied),
+        ("library.sqlite3-wal.tmp", false, NotFound),
+        ("library.sqlite3-shm.tmp", false, NotFound),
+        ("unrelated.tmp", true, NotFound),
+        ("copy-library.sqlite3-wal.tmp", true, NotFound),
+        ("library.sqlite3-shm.tmp.old", true, NotFound),
+        (".previous-1/library.sqlite3-wal.tmp", true, NotFound),
+        (".restore-1/library.sqlite3-shm.tmp", true, NotFound),
+        ("library.sqlite3", true, NotFound),
+        ("library.sqlite3-wal", true, NotFound),
+        ("library.sqlite3-shm", true, NotFound),
+        (".restore-pending", true, NotFound),
+    ] {
+        let result = fingerprint_file(
+            root,
+            &root.join(name),
+            windows,
+            Err(kind.into()),
+            || -> io::Result<Vec<io::Result<OsString>>> {
+                panic!("Unexpected re-enumeration for {name}")
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), kind, "{name}");
+    }
+}
+
+#[test]
+fn fingerprint_requires_complete_fresh_enumeration() {
+    let root = Path::new("live");
+    let path = root.join("library.sqlite3-wal.tmp");
+    let missing = || Err(io::ErrorKind::NotFound.into());
+    let listing_error = io::ErrorKind::PermissionDenied;
+    let open_error = fingerprint_file(root, &path, true, missing(), || {
+        Err::<Vec<io::Result<OsString>>, _>(listing_error.into())
+    });
+    assert_eq!(open_error.unwrap_err().kind(), listing_error);
+    let iteration_error = fingerprint_file(root, &path, true, missing(), || {
+        Ok([
+            Ok(OsString::from("library.sqlite3")),
+            Err(listing_error.into()),
+        ])
+    });
+    assert_eq!(iteration_error.unwrap_err().kind(), listing_error);
+}
+
+#[test]
+fn fingerprint_compares_readable_temporary_and_recovery_artifacts() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    for path in [
+        ".previous-1",
+        ".restore-1",
+        "backups",
+        "covers",
+        "attachments",
+    ] {
+        fs::create_dir(root.join(path)).unwrap();
+    }
+    let temporary = ["library.sqlite3-wal.tmp", "library.sqlite3-shm.tmp"];
+    let stable = [
+        "library.sqlite3",
+        "library.sqlite3-wal",
+        "library.sqlite3-shm",
+        ".restore-pending",
+        ".previous-1/library.sqlite3",
+        ".restore-1/library.sqlite3",
+        "backups/before-restore-1.zip",
+        "covers/sentinel.png",
+        "attachments/sentinel.bin",
+    ];
+    for path in temporary.into_iter().chain(stable) {
+        fs::write(root.join(path), b"original").unwrap();
+    }
+    let original = tree(root);
+    for path in temporary {
+        assert_eq!(original[Path::new(path)], b"original", "{path}");
+        fs::remove_file(root.join(path)).unwrap();
+        assert_ne!(tree(root), original, "{path} disappeared");
+        fs::write(root.join(path), b"original").unwrap();
+    }
+    for path in stable {
+        fs::write(root.join(path), b"changed").unwrap();
+        assert_ne!(tree(root), original, "{path} changed");
+        fs::write(root.join(path), b"original").unwrap();
+    }
 }
 
 pub(super) struct DestinationWriter {

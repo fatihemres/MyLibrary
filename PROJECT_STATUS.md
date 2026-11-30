@@ -1,5 +1,15 @@
 # MyLibrary — Project Status
 
+## Windows recovery fingerprint candidate — 2026-11-30
+
+Canonical `v2` is `4a1296652f32f8fbbcc344016070626c30a7fadf` after [PR #63](https://github.com/fatihemres/MyLibrary/pull/63). [Final push CodeQL](https://github.com/fatihemres/MyLibrary/actions/runs/45414127982) passed 3/3. The separate Advanced Security success belongs to the PR.
+
+The original pre-Collections baseline remains **FAILED**. Windows frontend 385/385 and native desktop 47/47 passed at that base. The original Rust run exited 101 with 45 passed and one failed recovery fingerprint test. A focused run reproduced the failure at the initial fingerprint. A later normal full Rust run passed 140 tests and retained one ignored benchmark. The evidence supports a likely Windows enumeration/read race. The file lifecycle remains unresolved, and no product recovery defect or data loss was confirmed.
+
+Open [#64](https://github.com/fatihemres/MyLibrary/issues/64) tracks the PO-authorized test-only candidate on `test/recovery-fingerprint-reliability-20261130` in the isolated `recovery-fingerprint-reliability-20261130` worktree. Local Windows evidence passed four deterministic tests, ten nine-point interruption runs, and two normal Rust suites. Independent exact-SHA review is pending. Publication, candidate CI, integration authorization, and issue closure remain separate gates. [Verification](VERIFICATION.md)
+
+[Issue #54](https://github.com/fatihemres/MyLibrary/issues/54) stays closed. [Issue #32](https://github.com/fatihemres/MyLibrary/issues/32) stays open. All 56 [Collections acceptance scenarios](docs/product/collections-specification.md) remain **NOT RUN** under [#33](https://github.com/fatihemres/MyLibrary/issues/33).
+
 ## Collections discovery checkpoint — 2026-11-24
 
 The PO resolved independent Wishlist membership and the related Manual, Smart, lifecycle and assisted-series product decisions for [#33](https://github.com/fatihemres/MyLibrary/issues/33). The documentation candidate records D-028 and COL-01 through COL-20. Schema, controls and delivery slices still require design and scoped authorization. The proposed acceptance cases await execution. [Decision ledger](docs/DECISIONS.md) · [Collections specification](docs/product/collections-specification.md)
