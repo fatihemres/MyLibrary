@@ -10,6 +10,8 @@ Open [#64](https://github.com/fatihemres/MyLibrary/issues/64) tracks the PO-auth
 
 The local corrective delta uses the enumerated entry type and limits the Windows omission to regular files. The same regression exposes the reviewed false success and passes with the correction. The corrected Windows runs passed five deterministic tests, all ten nine-point interruption attempts, and the first complete Rust suite. The second Rust run exited 101 on a strict read of a missing `LIBRARY.SQLITE3.tmp` entry under `.previous-*`. The full Rust gate remains **CHANGES REQUIRED** and independent delta review is pending. Publication, candidate CI, integration authorization, and issue closure remain separate gates. [Verification](VERIFICATION.md)
 
+Subsequent Astra review, as reported by the PO, confirmed that candidate `12c367200c2e66aa0b86f9ddd42439e17c047991` resolves the directory-classification blocker. The local diagnostic delta records the crash point, fingerprint phase, artifact, operation, original OS error, and initial fingerprint membership, and retains a failed synthetic fixture. Six fingerprint tests, three nine-point interruption attempts, and one complete Rust run passed. The nested `.previous-*/LIBRARY.SQLITE3.tmp` failure did not recur in those runs. Its lifecycle remains unresolved and Stage B remains on hold. [Verification](VERIFICATION.md)
+
 [Issue #54](https://github.com/fatihemres/MyLibrary/issues/54) stays closed. [Issue #32](https://github.com/fatihemres/MyLibrary/issues/32) stays open. All 56 [Collections acceptance scenarios](docs/product/collections-specification.md) remain **NOT RUN** under [#33](https://github.com/fatihemres/MyLibrary/issues/33).
 
 ## Collections discovery checkpoint — 2026-11-24

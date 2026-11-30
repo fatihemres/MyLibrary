@@ -35,6 +35,17 @@ The second Rust run failed in the interruption test when reading an enumerated `
 
 Corrective Windows evidence is in the ignored `.cache/issue64-corrective-20261130/` directory, including command logs, all interruption attempts, and source and binary provenance. Independent delta review is pending. The original canonical frontend and native desktop results retain their base attribution. All 56 Collections acceptance scenarios remain **NOT RUN**.
 
+**Phase-aware diagnostic delta.** The PO reported that Astra's independent review confirmed the directory-classification fix at `12c367200c2e66aa0b86f9ddd42439e17c047991`. The previous second full-run failure remains evidence. The test now records the crash point and phase (initial, after startup 1, or after startup 2), relative artifact, enumerated type when available, failed filesystem operation, original OS error, and membership in the immutable initial fingerprint. On failure, it preserves the synthetic fixture and rethrows the original panic. The filename exception and recovery assertions are preserved. An unexpected successful startup fails immediately.
+
+| Bounded Windows diagnostic check | Result |
+| --- | --- |
+| Fingerprint tests on the newly compiled Cargo library binary | Exit 0, 6 passed, 0 failed, 0 ignored, 46 filtered. The new regression moves a nested `LIBRARY.SQLITE3.tmp` after enumeration and verifies the original NotFound, reported phase, baseline membership, and fixture retention for initial capture and both later phases. |
+| Exact nine-point interruption test | Three attempts, exits 0, 0, 0. Nine child starts and 51 filtered tests per attempt. |
+| One normal `npm run test:rust` | Exit 0, 146 passed, 0 failed, 1 ignored, 0 filtered. Both unit targets, all eight integration targets, and doc-tests completed. The opt-in migration benchmark stayed ignored. |
+| Cargo fmt, locked all-target Cargo check, scoped Markdown and link validation, and `git diff --check` | Exit 0 for each. |
+
+The nested NotFound did not recur and no integrity anomaly was observed in the bounded Windows runs. The historical interruption point, fingerprint phase, and temporary-file lifecycle remain unknown. The final acceptance gate and the frontend and native desktop suites were outside this diagnostic run. Command logs and diagnostic binary provenance are in `.cache/issue64-phase-diagnostics-20261130/`. Stage B remains on hold.
+
 ---
 
 # PO decision vs. test evidence — administrative closures 2026-11-23

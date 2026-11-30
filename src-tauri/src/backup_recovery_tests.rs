@@ -112,7 +112,6 @@ fn restore_crash_child() {
 
 #[test]
 fn process_interruptions_fail_closed_on_repeated_startup() {
-    let mut failures = Vec::new();
     for (point, injected_failures) in [
         ("before-move", ""),
         ("moved:library.sqlite3", ""),
@@ -124,65 +123,72 @@ fn process_interruptions_fail_closed_on_repeated_startup() {
         ("undo-install:library.sqlite3", "install:covers"),
         ("undo-move:covers", "install:covers"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("synthetic-only"),
-            b"Issue54 synthetic fixture",
-        )
-        .unwrap();
-        let source = seed(&dir.path().join("source"), "incoming");
-        let archive = dir.path().join("input.zip");
-        source.backup(&archive).unwrap();
-        let root = dir.path().join("live");
-        let live = seed(&root, "original");
-        let before = records(&live);
-        drop(live);
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "backup::recovery_tests::restore_crash_child",
-                "--nocapture",
-            ])
-            .env("MYLIBRARY_TEST_SYNTHETIC_ROOT", &root)
-            .env("MYLIBRARY_TEST_ARCHIVE", &archive)
-            .env("MYLIBRARY_TEST_CRASH_POINT", point)
-            .env("MYLIBRARY_TEST_FAILURES", injected_failures)
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(86), "{point}");
-        let preserved = tree(&root);
-        for attempt in 0..2 {
-            match Store::open(root.clone()) {
-                Ok(s) => failures.push(format!(
-                    "{point} startup {attempt} opened {} copies",
-                    s.snapshot("", false).unwrap()["books"]
-                        .as_array()
-                        .unwrap()
-                        .len()
-                )),
-                Err(e) => assert!(e.to_string().contains("recovery"), "{e}"),
+        with_interruption_fixture(tempfile::tempdir().unwrap(), |dir| {
+            fs::write(dir.join("synthetic-only"), b"Issue54 synthetic fixture").unwrap();
+            let source = seed(&dir.join("source"), "incoming");
+            let archive = dir.join("input.zip");
+            source.backup(&archive).unwrap();
+            let root = dir.join("live");
+            let live = seed(&root, "original");
+            let before = records(&live);
+            drop(live);
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "backup::recovery_tests::restore_crash_child",
+                    "--nocapture",
+                ])
+                .env("MYLIBRARY_TEST_SYNTHETIC_ROOT", &root)
+                .env("MYLIBRARY_TEST_ARCHIVE", &archive)
+                .env("MYLIBRARY_TEST_CRASH_POINT", point)
+                .env("MYLIBRARY_TEST_FAILURES", injected_failures)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(86), "{point}");
+            let preserved = interruption_fingerprint(
+                fingerprint_tree(&root, cfg!(windows), fingerprint_entry_type),
+                point,
+                "initial",
+                None,
+            );
+            for phase in ["after startup 1", "after startup 2"] {
+                match Store::open(root.clone()) {
+                    Ok(s) => panic!(
+                        "{point} {phase} opened {} copies",
+                        s.snapshot("", false).unwrap()["books"]
+                            .as_array()
+                            .unwrap()
+                            .len()
+                    ),
+                    Err(e) => assert!(e.to_string().contains("recovery"), "{e}"),
+                }
+                let current = interruption_fingerprint(
+                    fingerprint_tree(&root, cfg!(windows), fingerprint_entry_type),
+                    point,
+                    phase,
+                    Some(&preserved),
+                );
+                assert_eq!(current, preserved, "{point}: {phase} changed artifacts");
             }
-            assert_eq!(tree(&root), preserved, "{point}: startup changed artifacts");
-        }
-        let safety = fs::read_dir(root.join("backups"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let rescued = Store::open(dir.path().join("rescue")).unwrap();
-        rescued.restore(&safety).unwrap();
-        assert_eq!(records(&rescued), before);
-        assert_eq!(
-            fs::read(rescued.root.join("covers/sentinel.png")).unwrap(),
-            b"original cover bytes"
-        );
-        assert_eq!(
-            fs::read(rescued.root.join("attachments/sentinel.bin")).unwrap(),
-            b"original attachment bytes"
-        );
+            let safety = fs::read_dir(root.join("backups"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let rescued = Store::open(dir.join("rescue")).unwrap();
+            rescued.restore(&safety).unwrap();
+            assert_eq!(records(&rescued), before);
+            assert_eq!(
+                fs::read(rescued.root.join("covers/sentinel.png")).unwrap(),
+                b"original cover bytes"
+            );
+            assert_eq!(
+                fs::read(rescued.root.join("attachments/sentinel.bin")).unwrap(),
+                b"original attachment bytes"
+            );
+        });
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -288,7 +294,7 @@ fn fingerprint_file<I: IntoIterator<Item = io::Result<OsString>>>(
     Ok(None)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum FingerprintEntry {
     Directory,
     RegularFile,
@@ -309,7 +315,67 @@ fn fingerprint_entry_type(entry: &fs::DirEntry) -> io::Result<FingerprintEntry> 
     })
 }
 
-fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+type Fingerprint = std::collections::BTreeMap<PathBuf, Vec<u8>>;
+
+#[derive(Debug)]
+struct FingerprintFailure {
+    relative: PathBuf,
+    entry_type: Option<FingerprintEntry>,
+    operation: &'static str,
+    error: io::Error,
+}
+
+impl std::fmt::Display for FingerprintFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let relative = if self.relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &self.relative
+        };
+        write!(
+            out,
+            "artifact={} entry_type={:?} operation={}: {}",
+            relative.display(),
+            self.entry_type,
+            self.operation,
+            self.error
+        )
+    }
+}
+
+fn with_interruption_fixture(
+    fixture: tempfile::TempDir,
+    run: impl FnOnce(&Path) + std::panic::UnwindSafe,
+) {
+    let path = fixture.path();
+    if let Err(first_failure) = std::panic::catch_unwind(|| run(path)) {
+        let retained = fixture.keep();
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Retained synthetic interruption fixture: {}",
+            retained.display()
+        );
+        std::panic::resume_unwind(first_failure);
+    }
+}
+
+fn interruption_fingerprint(
+    result: std::result::Result<Fingerprint, FingerprintFailure>,
+    point: &str,
+    phase: &str,
+    initial: Option<&Fingerprint>,
+) -> Fingerprint {
+    result.unwrap_or_else(|failure| {
+        let baseline = match initial {
+            None => "unavailable",
+            Some(initial) if initial.contains_key(&failure.relative) => "present",
+            Some(_) => "absent",
+        };
+        panic!("Fingerprint failed at {point}, phase={phase}, initial_fingerprint={baseline}: {failure}");
+    })
+}
+
+fn tree(root: &Path) -> Fingerprint {
     fingerprint_tree(root, cfg!(windows), fingerprint_entry_type).unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -317,51 +383,62 @@ fn fingerprint_tree(
     root: &Path,
     windows: bool,
     classify: impl Fn(&fs::DirEntry) -> io::Result<FingerprintEntry>,
-) -> io::Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+) -> std::result::Result<Fingerprint, FingerprintFailure> {
     fn visit(
         root: &Path,
         dir: &Path,
+        dir_type: Option<FingerprintEntry>,
         windows: bool,
         classify: &impl Fn(&fs::DirEntry) -> io::Result<FingerprintEntry>,
-        out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
-    ) -> io::Result<()> {
-        let traversal_error = |error: io::Error| {
-            io::Error::new(
-                error.kind(),
-                format!("Cannot enumerate {}: {error}", dir.display()),
-            )
+        out: &mut Fingerprint,
+    ) -> std::result::Result<(), FingerprintFailure> {
+        let traversal_error = |operation, error| FingerprintFailure {
+            relative: dir.strip_prefix(root).unwrap().to_path_buf(),
+            entry_type: dir_type,
+            operation,
+            error,
         };
-        for entry in fs::read_dir(dir).map_err(traversal_error)? {
-            let entry = entry.map_err(traversal_error)?;
+        for entry in fs::read_dir(dir).map_err(|e| traversal_error("read_dir", e))? {
+            let entry = entry.map_err(|e| traversal_error("read_dir.next", e))?;
             let path = entry.path();
             let relative = path.strip_prefix(root).unwrap();
-            let kind = classify(&entry).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("Cannot classify {}: {error}", path.display()),
-                )
+            let kind = classify(&entry).map_err(|error| FingerprintFailure {
+                relative: relative.to_path_buf(),
+                entry_type: None,
+                operation: "file_type",
+                error,
             })?;
             // Preserve the existing traversal of symlinks to directories.
             if matches!(kind, FingerprintEntry::Directory)
                 || (matches!(kind, FingerprintEntry::Symlink) && path.is_dir())
             {
                 out.insert(relative.to_path_buf(), Vec::new());
-                visit(root, &path, windows, classify, out)?;
+                visit(root, &path, Some(kind), windows, classify, out)?;
             } else if path.file_name().unwrap() == ".library.lock" {
                 out.insert(relative.to_path_buf(), Vec::new());
             } else {
+                let operation = std::cell::Cell::new("read");
+                let listing_operation = &operation;
                 let bytes = fingerprint_file(
                     root,
                     &path,
                     windows && matches!(kind, FingerprintEntry::RegularFile),
                     fs::read(&path),
-                    || Ok(fs::read_dir(dir)?.map(|entry| entry.map(|entry| entry.file_name()))),
+                    || {
+                        let entries = fs::read_dir(dir)
+                            .inspect_err(|_| listing_operation.set("fresh read_dir"))?;
+                        Ok(entries.map(move |entry| {
+                            entry
+                                .inspect_err(|_| listing_operation.set("fresh read_dir.next"))
+                                .map(|entry| entry.file_name())
+                        }))
+                    },
                 )
-                .map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("Cannot fingerprint {}: {error}", path.display()),
-                    )
+                .map_err(|error| FingerprintFailure {
+                    relative: relative.to_path_buf(),
+                    entry_type: Some(kind),
+                    operation: operation.get(),
+                    error,
                 })?;
                 if let Some(bytes) = bytes {
                     out.insert(relative.to_path_buf(), bytes);
@@ -370,9 +447,70 @@ fn fingerprint_tree(
         }
         Ok(())
     }
-    let mut out = std::collections::BTreeMap::new();
-    visit(root, root, windows, &classify, &mut out)?;
+    let mut out = Fingerprint::new();
+    visit(root, root, None, windows, &classify, &mut out)?;
     Ok(out)
+}
+
+#[test]
+fn fingerprint_diagnostics_preserve_nested_read_failure_and_fixture() {
+    let temporary = tempfile::tempdir().unwrap();
+    let relative = Path::new(".previous-1/LIBRARY.SQLITE3.tmp");
+    for (phase, expected_baseline) in [
+        ("initial", None),
+        ("after startup 1", Some("present")),
+        ("after startup 2", Some("present")),
+    ] {
+        let fixture = tempfile::tempdir_in(temporary.path()).unwrap();
+        let location = fixture.path().to_path_buf();
+        let failure = std::panic::catch_unwind(|| {
+            with_interruption_fixture(fixture, |dir| {
+                let root = dir.join("live");
+                let path = root.join(relative);
+                let parked = dir.join("parked");
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"synthetic artifact").unwrap();
+                let initial = expected_baseline.map(|_| tree(&root));
+                let result = fingerprint_tree(&root, true, |entry| {
+                    let kind = fingerprint_entry_type(entry)?;
+                    if entry.path() == path {
+                        fs::rename(&path, &parked).unwrap();
+                    }
+                    Ok(kind)
+                });
+                interruption_fingerprint(result, "moved:covers", phase, initial.as_ref());
+            });
+        })
+        .unwrap_err();
+        let message = failure.downcast_ref::<String>().unwrap();
+        let artifact = Path::new(".previous-1").join("LIBRARY.SQLITE3.tmp");
+        assert!(
+            message.contains(&format!("moved:covers, phase={phase},")),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "initial_fingerprint={}",
+                expected_baseline.unwrap_or("unavailable")
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "artifact={} entry_type=Some(RegularFile) operation=read:",
+                artifact.display()
+            )),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&io::Error::from_raw_os_error(2).to_string()),
+            "{message}"
+        );
+        assert_eq!(
+            fs::read(location.join("parked")).unwrap(),
+            b"synthetic artifact"
+        );
+    }
 }
 
 #[test]
@@ -400,13 +538,13 @@ fn fingerprint_classification_controls_disappearance() {
     fs::create_dir(&path).unwrap();
     fs::write(path.join("sentinel"), b"directory sentinel").unwrap();
     let error = fingerprint_tree(&root, true, |_| Err(PermissionDenied.into())).unwrap_err();
-    assert_eq!(error.kind(), PermissionDenied);
-    assert!(error.to_string().starts_with("Cannot classify "));
+    assert_eq!(error.error.kind(), PermissionDenied);
+    assert_eq!(error.operation, "file_type");
 
     let parked_dir = fixture.path().join("parked-directory");
     let error = move_entry(&parked_dir).expect_err("disappeared directory was omitted");
-    assert_eq!(error.kind(), NotFound);
-    assert!(error.to_string().starts_with("Cannot enumerate "));
+    assert_eq!(error.error.kind(), NotFound);
+    assert_eq!(error.operation, "read_dir");
     assert_eq!(
         fs::read(parked_dir.join("sentinel")).unwrap(),
         b"directory sentinel"
@@ -420,8 +558,8 @@ fn fingerprint_classification_controls_disappearance() {
             Ok(kind)
         })
         .unwrap_err();
-        assert_eq!(error.kind(), NotFound);
-        assert!(error.to_string().starts_with("Cannot fingerprint "));
+        assert_eq!(error.error.kind(), NotFound);
+        assert_eq!(error.operation, "read");
     }
 }
 
