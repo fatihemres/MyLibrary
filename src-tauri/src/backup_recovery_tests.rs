@@ -259,7 +259,7 @@ fn partial_destination_write_never_leaves_a_final_filename() {
 fn fingerprint_file<I: IntoIterator<Item = io::Result<OsString>>>(
     root: &Path,
     path: &Path,
-    windows: bool,
+    allow_temporary_omission: bool,
     contents: io::Result<Vec<u8>>,
     fresh_names: impl FnOnce() -> io::Result<I>,
 ) -> io::Result<Option<Vec<u8>>> {
@@ -268,7 +268,7 @@ fn fingerprint_file<I: IntoIterator<Item = io::Result<OsString>>>(
         Err(error) => error,
     };
     let name = path.file_name().unwrap();
-    if !windows
+    if !allow_temporary_omission
         || path.parent() != Some(root)
         || error.kind() != io::ErrorKind::NotFound
         || !(name.eq_ignore_ascii_case("library.sqlite3-shm.tmp")
@@ -288,30 +288,141 @@ fn fingerprint_file<I: IntoIterator<Item = io::Result<OsString>>>(
     Ok(None)
 }
 
+#[derive(Clone, Copy)]
+enum FingerprintEntry {
+    Directory,
+    RegularFile,
+    Symlink,
+    Other,
+}
+
+fn fingerprint_entry_type(entry: &fs::DirEntry) -> io::Result<FingerprintEntry> {
+    let kind = entry.file_type()?;
+    Ok(if kind.is_dir() {
+        FingerprintEntry::Directory
+    } else if kind.is_file() {
+        FingerprintEntry::RegularFile
+    } else if kind.is_symlink() {
+        FingerprintEntry::Symlink
+    } else {
+        FingerprintEntry::Other
+    })
+}
+
 fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
-    fn visit(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
+    fingerprint_tree(root, cfg!(windows), fingerprint_entry_type).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn fingerprint_tree(
+    root: &Path,
+    windows: bool,
+    classify: impl Fn(&fs::DirEntry) -> io::Result<FingerprintEntry>,
+) -> io::Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        windows: bool,
+        classify: &impl Fn(&fs::DirEntry) -> io::Result<FingerprintEntry>,
+        out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    ) -> io::Result<()> {
+        let traversal_error = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!("Cannot enumerate {}: {error}", dir.display()),
+            )
+        };
+        for entry in fs::read_dir(dir).map_err(traversal_error)? {
+            let entry = entry.map_err(traversal_error)?;
+            let path = entry.path();
             let relative = path.strip_prefix(root).unwrap();
-            if path.is_dir() {
+            let kind = classify(&entry).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("Cannot classify {}: {error}", path.display()),
+                )
+            })?;
+            // Preserve the existing traversal of symlinks to directories.
+            if matches!(kind, FingerprintEntry::Directory)
+                || (matches!(kind, FingerprintEntry::Symlink) && path.is_dir())
+            {
                 out.insert(relative.to_path_buf(), Vec::new());
-                visit(root, &path, out);
+                visit(root, &path, windows, classify, out)?;
             } else if path.file_name().unwrap() == ".library.lock" {
                 out.insert(relative.to_path_buf(), Vec::new());
             } else {
-                let bytes = fingerprint_file(root, &path, cfg!(windows), fs::read(&path), || {
-                    Ok(fs::read_dir(dir)?.map(|entry| entry.map(|entry| entry.file_name())))
-                })
-                .unwrap_or_else(|e| panic!("Cannot fingerprint {}: {e}", path.display()));
+                let bytes = fingerprint_file(
+                    root,
+                    &path,
+                    windows && matches!(kind, FingerprintEntry::RegularFile),
+                    fs::read(&path),
+                    || Ok(fs::read_dir(dir)?.map(|entry| entry.map(|entry| entry.file_name()))),
+                )
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("Cannot fingerprint {}: {error}", path.display()),
+                    )
+                })?;
                 if let Some(bytes) = bytes {
                     out.insert(relative.to_path_buf(), bytes);
                 }
             }
         }
+        Ok(())
     }
     let mut out = std::collections::BTreeMap::new();
-    visit(root, root, &mut out);
-    out
+    visit(root, root, windows, &classify, &mut out)?;
+    Ok(out)
+}
+
+#[test]
+fn fingerprint_classification_controls_disappearance() {
+    use io::ErrorKind::{NotFound, PermissionDenied};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("live");
+    fs::create_dir(&root).unwrap();
+    let path = root.join("library.sqlite3-wal.tmp");
+    let move_entry = |destination: &Path| {
+        fingerprint_tree(&root, true, |entry| {
+            assert_eq!(entry.path(), path);
+            let kind = fingerprint_entry_type(entry)?;
+            fs::rename(&path, destination).unwrap();
+            Ok(kind)
+        })
+    };
+
+    fs::write(&path, b"regular file").unwrap();
+    let parked_file = fixture.path().join("parked-file");
+    assert!(move_entry(&parked_file).unwrap().is_empty());
+    assert_eq!(fs::read(parked_file).unwrap(), b"regular file");
+
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("sentinel"), b"directory sentinel").unwrap();
+    let error = fingerprint_tree(&root, true, |_| Err(PermissionDenied.into())).unwrap_err();
+    assert_eq!(error.kind(), PermissionDenied);
+    assert!(error.to_string().starts_with("Cannot classify "));
+
+    let parked_dir = fixture.path().join("parked-directory");
+    let error = move_entry(&parked_dir).expect_err("disappeared directory was omitted");
+    assert_eq!(error.kind(), NotFound);
+    assert!(error.to_string().starts_with("Cannot enumerate "));
+    assert_eq!(
+        fs::read(parked_dir.join("sentinel")).unwrap(),
+        b"directory sentinel"
+    );
+
+    // A real removal supplies NotFound; the entry type is simulated without creating a symlink.
+    for kind in [FingerprintEntry::Symlink, FingerprintEntry::Other] {
+        fs::write(&path, b"stand-in").unwrap();
+        let error = fingerprint_tree(&root, true, |_| {
+            fs::remove_file(&path).unwrap();
+            Ok(kind)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), NotFound);
+        assert!(error.to_string().starts_with("Cannot fingerprint "));
+    }
 }
 
 #[test]
