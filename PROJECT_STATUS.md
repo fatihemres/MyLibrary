@@ -1,5 +1,27 @@
 # MyLibrary — Project Status
 
+## Windows recovery fingerprint reinvestigation — 2026-12-18
+
+[Issue #64](https://github.com/fatihemres/MyLibrary/issues/64) remains open. The second full Rust run on local candidate `119be14` failed before either startup. The preserved fixture still matches its 39-entry manifest. The later rescue of a copy does not change that failed result.
+
+On `test/recovery-fingerprint-reliability-20261130`, the revised Windows fixture reserves three observed scratch paths with nonempty directories. The [test walker](src-tauri/src/backup_recovery_tests.rs) now rejects every failed file read and compares entry types as well as paths and bytes. Controlled experiments reproduced the race without identifying its producer. [Verification](VERIFICATION.md) separates those findings from the exact-commit gate.
+
+Canonical `v2` remains `4a1296652f32f8fbbcc344016070626c30a7fadf`. This work is local. Independent review and separate PO authorization are required before publication. [Collections #33](https://github.com/fatihemres/MyLibrary/issues/33) remains blocked pending resolution of #64.
+
+## Windows recovery fingerprint candidate — 2026-11-30
+
+Canonical `v2` is `4a1296652f32f8fbbcc344016070626c30a7fadf` after [PR #63](https://github.com/fatihemres/MyLibrary/pull/63). [Final push CodeQL](https://github.com/fatihemres/MyLibrary/actions/runs/45414127982) passed 3/3. The separate Advanced Security success belongs to the PR.
+
+The original pre-Collections baseline remains **FAILED**. Windows frontend 385/385 and native desktop 47/47 passed at that base. The original Rust run exited 101 with 45 passed and one failed recovery fingerprint test. A focused run reproduced the failure at the initial fingerprint. A later normal full Rust run passed 140 tests and retained one ignored benchmark. The evidence supports a likely Windows enumeration/read race. The file lifecycle remains unresolved, and no product recovery defect or data loss was confirmed.
+
+Open [#64](https://github.com/fatihemres/MyLibrary/issues/64) tracks the PO-authorized test-only work on `test/recovery-fingerprint-reliability-20261130` in the isolated `recovery-fingerprint-reliability-20261130` worktree. Initial candidate `40bcfda1ce7848f21afcbed886882bdc8b652cfc` passed four deterministic tests, ten nine-point interruption runs, and two normal Rust suites on Windows. Independent review returned **CHANGES REQUIRED**. A sentinel-containing WAL `.tmp` directory moved after enumeration, and the walker returned an empty fingerprint.
+
+The local corrective delta uses the enumerated entry type and limits the Windows omission to regular files. The same regression exposes the reviewed false success and passes with the correction. The corrected Windows runs passed five deterministic tests, all ten nine-point interruption attempts, and the first complete Rust suite. The second Rust run exited 101 on a strict read of a missing `LIBRARY.SQLITE3.tmp` entry under `.previous-*`. The full Rust gate remains **CHANGES REQUIRED** and independent delta review is pending. Publication, candidate CI, integration authorization, and issue closure remain separate gates. [Verification](VERIFICATION.md)
+
+Subsequent Astra review, as reported by the PO, confirmed that candidate `12c367200c2e66aa0b86f9ddd42439e17c047991` resolves the directory-classification blocker. The local diagnostic delta records the crash point, fingerprint phase, artifact, operation, original OS error, and initial fingerprint membership, and retains a failed synthetic fixture. Six fingerprint tests, three nine-point interruption attempts, and one complete Rust run passed. The nested `.previous-*/LIBRARY.SQLITE3.tmp` failure did not recur in those runs. Its lifecycle remains unresolved and Stage B remains on hold. [Verification](VERIFICATION.md)
+
+[Issue #54](https://github.com/fatihemres/MyLibrary/issues/54) stays closed. [Issue #32](https://github.com/fatihemres/MyLibrary/issues/32) stays open. All 56 [Collections acceptance scenarios](docs/product/collections-specification.md) remain **NOT RUN** under [#33](https://github.com/fatihemres/MyLibrary/issues/33).
+
 ## Collections discovery checkpoint — 2026-11-24
 
 The PO resolved independent Wishlist membership and the related Manual, Smart, lifecycle and assisted-series product decisions for [#33](https://github.com/fatihemres/MyLibrary/issues/33). The documentation candidate records D-028 and COL-01 through COL-20. Schema, controls and delivery slices still require design and scoped authorization. The proposed acceptance cases await execution. [Decision ledger](docs/DECISIONS.md) · [Collections specification](docs/product/collections-specification.md)
