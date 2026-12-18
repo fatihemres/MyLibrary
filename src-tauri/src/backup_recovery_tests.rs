@@ -1,10 +1,19 @@
 use super::*;
 use serde_json::Value;
-use std::{cell::RefCell, ffi::OsString, io, process::Command};
+use std::{cell::RefCell, io, process::Command};
 
 thread_local! { static FAILURES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
 
 pub(super) fn point(name: &str) -> Result<()> {
+    #[cfg(windows)]
+    if name == "before-move" && std::env::var_os("MYLIBRARY_TEST_FINGERPRINT").is_some() {
+        let root = PathBuf::from(std::env::var_os("MYLIBRARY_TEST_SYNTHETIC_ROOT").unwrap());
+        assert_eq!(
+            fs::read(root.parent().unwrap().join("synthetic-only"))?,
+            b"Issue54 synthetic fixture"
+        );
+        reserve_previous_name(&root)?;
+    }
     if name == "before-move" && std::env::var_os("MYLIBRARY_TEST_SIDECARS").is_some() {
         let root = PathBuf::from(std::env::var_os("MYLIBRARY_TEST_SYNTHETIC_ROOT").unwrap());
         for name in ["library.sqlite3-wal", "library.sqlite3-shm"] {
@@ -24,6 +33,56 @@ pub(super) fn point(name: &str) -> Result<()> {
     if FAILURES.with(|f| f.borrow().iter().any(|v| v == name)) {
         return Err(format!("injected {name}").into());
     }
+    Ok(())
+}
+
+// On Windows we observed short-lived entries at these names, including after child exit.
+// Occupy them before the triggering operations. A nonempty directory cannot be
+// opened as a scratch file, and its sentinel is part of every strict fingerprint.
+const SIDECAR_GUARDS: [&str; 2] = ["LIBRARY.SQLITE3-WAL.tmp", "LIBRARY.SQLITE3-SHM.tmp"];
+const PREVIOUS_GUARD: &str = "LIBRARY.SQLITE3.tmp";
+const SENTINEL: &[u8] = b"synthetic recovery sentinel";
+
+fn reserve_name(dir: &Path, name: &str) -> io::Result<()> {
+    let path = dir.join(name);
+    fs::create_dir(&path)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path.join("sentinel"))?
+        .write_all(SENTINEL)
+}
+
+fn seed_fingerprinted_live(root: &Path) -> Store {
+    #[cfg(windows)]
+    {
+        fs::create_dir(root).unwrap();
+        for name in SIDECAR_GUARDS {
+            reserve_name(root, name).unwrap();
+        }
+    }
+    seed(root, "original")
+}
+
+fn reserve_previous_name(root: &Path) -> Result<()> {
+    // The child has exactly one fresh previous generation at before-move.
+    // Never use journal contents to choose a write destination.
+    let mut previous = None;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".previous-")
+        {
+            if previous.is_some() || !entry.file_type()?.is_dir() {
+                return Err("Unexpected synthetic previous generation".into());
+            }
+            previous = Some(entry.path());
+        }
+    }
+    let previous = previous.ok_or("Missing synthetic previous generation")?;
+    reserve_name(&previous, PREVIOUS_GUARD)?;
     Ok(())
 }
 
@@ -129,7 +188,7 @@ fn process_interruptions_fail_closed_on_repeated_startup() {
             let archive = dir.join("input.zip");
             source.backup(&archive).unwrap();
             let root = dir.join("live");
-            let live = seed(&root, "original");
+            let live = seed_fingerprinted_live(&root);
             let before = records(&live);
             drop(live);
             let status = Command::new(std::env::current_exe().unwrap())
@@ -141,16 +200,19 @@ fn process_interruptions_fail_closed_on_repeated_startup() {
                 .env("MYLIBRARY_TEST_SYNTHETIC_ROOT", &root)
                 .env("MYLIBRARY_TEST_ARCHIVE", &archive)
                 .env("MYLIBRARY_TEST_CRASH_POINT", point)
+                .env("MYLIBRARY_TEST_FINGERPRINT", "1")
                 .env("MYLIBRARY_TEST_FAILURES", injected_failures)
                 .status()
                 .unwrap();
             assert_eq!(status.code(), Some(86), "{point}");
             let preserved = interruption_fingerprint(
-                fingerprint_tree(&root, cfg!(windows), fingerprint_entry_type),
+                fingerprint_tree(&root, fingerprint_entry_type),
                 point,
                 "initial",
                 None,
             );
+            #[cfg(windows)]
+            assert_guarded_baseline(&preserved);
             for phase in ["after startup 1", "after startup 2"] {
                 match Store::open(root.clone()) {
                     Ok(s) => panic!(
@@ -163,7 +225,7 @@ fn process_interruptions_fail_closed_on_repeated_startup() {
                     Err(e) => assert!(e.to_string().contains("recovery"), "{e}"),
                 }
                 let current = interruption_fingerprint(
-                    fingerprint_tree(&root, cfg!(windows), fingerprint_entry_type),
+                    fingerprint_tree(&root, fingerprint_entry_type),
                     point,
                     phase,
                     Some(&preserved),
@@ -262,39 +324,7 @@ fn partial_destination_write_never_leaves_a_final_filename() {
     assert!(!destination.exists(), "partial final ZIP remains");
 }
 
-fn fingerprint_file<I: IntoIterator<Item = io::Result<OsString>>>(
-    root: &Path,
-    path: &Path,
-    allow_temporary_omission: bool,
-    contents: io::Result<Vec<u8>>,
-    fresh_names: impl FnOnce() -> io::Result<I>,
-) -> io::Result<Option<Vec<u8>>> {
-    let error = match contents {
-        Ok(bytes) => return Ok(Some(bytes)),
-        Err(error) => error,
-    };
-    let name = path.file_name().unwrap();
-    if !allow_temporary_omission
-        || path.parent() != Some(root)
-        || error.kind() != io::ErrorKind::NotFound
-        || !(name.eq_ignore_ascii_case("library.sqlite3-shm.tmp")
-            || name.eq_ignore_ascii_case("library.sqlite3-wal.tmp"))
-    {
-        return Err(error);
-    }
-
-    // Windows can return a stale entry after child exit. Require a complete fresh listing.
-    let mut listed = false;
-    for entry in fresh_names()? {
-        listed |= entry?.eq_ignore_ascii_case(name);
-    }
-    if listed {
-        return Err(error);
-    }
-    Ok(None)
-}
-
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FingerprintEntry {
     Directory,
     RegularFile,
@@ -315,7 +345,25 @@ fn fingerprint_entry_type(entry: &fs::DirEntry) -> io::Result<FingerprintEntry> 
     })
 }
 
-type Fingerprint = std::collections::BTreeMap<PathBuf, Vec<u8>>;
+type Fingerprint = std::collections::BTreeMap<PathBuf, (FingerprintEntry, Vec<u8>)>;
+
+fn assert_guarded_baseline(initial: &Fingerprint) {
+    let check = |path: PathBuf| {
+        assert_eq!(initial[&path].0, FingerprintEntry::Directory);
+        let (kind, bytes) = &initial[&path.join("sentinel")];
+        assert_eq!(*kind, FingerprintEntry::RegularFile);
+        assert_eq!(bytes, SENTINEL);
+    };
+    for name in SIDECAR_GUARDS {
+        check(PathBuf::from(name));
+    }
+    let mut previous = initial.keys().filter(|path| {
+        path.components().count() == 1 && path.to_string_lossy().starts_with(".previous-")
+    });
+    let dir = previous.next().expect("missing previous generation");
+    assert!(previous.next().is_none());
+    check(dir.join(PREVIOUS_GUARD));
+}
 
 #[derive(Debug)]
 struct FingerprintFailure {
@@ -376,19 +424,17 @@ fn interruption_fingerprint(
 }
 
 fn tree(root: &Path) -> Fingerprint {
-    fingerprint_tree(root, cfg!(windows), fingerprint_entry_type).unwrap_or_else(|e| panic!("{e}"))
+    fingerprint_tree(root, fingerprint_entry_type).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn fingerprint_tree(
     root: &Path,
-    windows: bool,
     classify: impl Fn(&fs::DirEntry) -> io::Result<FingerprintEntry>,
 ) -> std::result::Result<Fingerprint, FingerprintFailure> {
     fn visit(
         root: &Path,
         dir: &Path,
         dir_type: Option<FingerprintEntry>,
-        windows: bool,
         classify: &impl Fn(&fs::DirEntry) -> io::Result<FingerprintEntry>,
         out: &mut Fingerprint,
     ) -> std::result::Result<(), FingerprintFailure> {
@@ -409,46 +455,27 @@ fn fingerprint_tree(
                 error,
             })?;
             // Preserve the existing traversal of symlinks to directories.
-            if matches!(kind, FingerprintEntry::Directory)
-                || (matches!(kind, FingerprintEntry::Symlink) && path.is_dir())
-            {
-                out.insert(relative.to_path_buf(), Vec::new());
-                visit(root, &path, Some(kind), windows, classify, out)?;
-            } else if path.file_name().unwrap() == ".library.lock" {
-                out.insert(relative.to_path_buf(), Vec::new());
+            let directory = matches!(kind, FingerprintEntry::Directory)
+                || (matches!(kind, FingerprintEntry::Symlink) && path.is_dir());
+            let bytes = if directory || path.file_name().unwrap() == ".library.lock" {
+                Vec::new()
             } else {
-                let operation = std::cell::Cell::new("read");
-                let listing_operation = &operation;
-                let bytes = fingerprint_file(
-                    root,
-                    &path,
-                    windows && matches!(kind, FingerprintEntry::RegularFile),
-                    fs::read(&path),
-                    || {
-                        let entries = fs::read_dir(dir)
-                            .inspect_err(|_| listing_operation.set("fresh read_dir"))?;
-                        Ok(entries.map(move |entry| {
-                            entry
-                                .inspect_err(|_| listing_operation.set("fresh read_dir.next"))
-                                .map(|entry| entry.file_name())
-                        }))
-                    },
-                )
-                .map_err(|error| FingerprintFailure {
+                fs::read(&path).map_err(|error| FingerprintFailure {
                     relative: relative.to_path_buf(),
                     entry_type: Some(kind),
-                    operation: operation.get(),
+                    operation: "read",
                     error,
-                })?;
-                if let Some(bytes) = bytes {
-                    out.insert(relative.to_path_buf(), bytes);
-                }
+                })?
+            };
+            out.insert(relative.to_path_buf(), (kind, bytes));
+            if directory {
+                visit(root, &path, Some(kind), classify, out)?;
             }
         }
         Ok(())
     }
     let mut out = Fingerprint::new();
-    visit(root, root, None, windows, &classify, &mut out)?;
+    visit(root, root, None, &classify, &mut out)?;
     Ok(out)
 }
 
@@ -471,7 +498,7 @@ fn fingerprint_diagnostics_preserve_nested_read_failure_and_fixture() {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(&path, b"synthetic artifact").unwrap();
                 let initial = expected_baseline.map(|_| tree(&root));
-                let result = fingerprint_tree(&root, true, |entry| {
+                let result = fingerprint_tree(&root, |entry| {
                     let kind = fingerprint_entry_type(entry)?;
                     if entry.path() == path {
                         fs::rename(&path, &parked).unwrap();
@@ -522,7 +549,7 @@ fn fingerprint_classification_controls_disappearance() {
     fs::create_dir(&root).unwrap();
     let path = root.join("library.sqlite3-wal.tmp");
     let move_entry = |destination: &Path| {
-        fingerprint_tree(&root, true, |entry| {
+        fingerprint_tree(&root, |entry| {
             assert_eq!(entry.path(), path);
             let kind = fingerprint_entry_type(entry)?;
             fs::rename(&path, destination).unwrap();
@@ -532,12 +559,14 @@ fn fingerprint_classification_controls_disappearance() {
 
     fs::write(&path, b"regular file").unwrap();
     let parked_file = fixture.path().join("parked-file");
-    assert!(move_entry(&parked_file).unwrap().is_empty());
+    let error = move_entry(&parked_file).unwrap_err();
+    assert_eq!(error.operation, "read");
+    assert_eq!(error.error.kind(), NotFound);
     assert_eq!(fs::read(parked_file).unwrap(), b"regular file");
 
     fs::create_dir(&path).unwrap();
     fs::write(path.join("sentinel"), b"directory sentinel").unwrap();
-    let error = fingerprint_tree(&root, true, |_| Err(PermissionDenied.into())).unwrap_err();
+    let error = fingerprint_tree(&root, |_| Err(PermissionDenied.into())).unwrap_err();
     assert_eq!(error.error.kind(), PermissionDenied);
     assert_eq!(error.operation, "file_type");
 
@@ -553,7 +582,7 @@ fn fingerprint_classification_controls_disappearance() {
     // A real removal supplies NotFound; the entry type is simulated without creating a symlink.
     for kind in [FingerprintEntry::Symlink, FingerprintEntry::Other] {
         fs::write(&path, b"stand-in").unwrap();
-        let error = fingerprint_tree(&root, true, |_| {
+        let error = fingerprint_tree(&root, |_| {
             fs::remove_file(&path).unwrap();
             Ok(kind)
         })
@@ -564,83 +593,118 @@ fn fingerprint_classification_controls_disappearance() {
 }
 
 #[test]
-fn fingerprint_windows_live_root_temporary_entries_must_vanish() {
-    let root = Path::new("live");
-    for (name, listed_name) in [
-        ("LIBRARY.SQLITE3-WAL.tmp", "library.sqlite3-wal.tmp"),
-        ("library.sqlite3-shm.tmp", "LIBRARY.SQLITE3-SHM.TMP"),
+fn fingerprint_rejects_vanished_files_in_every_location() {
+    for name in [
+        "library.sqlite3-wal.tmp",
+        "LIBRARY.SQLITE3-SHM.tmp",
+        "unrelated.tmp",
+        "copy-library.sqlite3-wal.tmp",
+        "library.sqlite3-shm.tmp.old",
+        ".previous-1/library.sqlite3-wal.tmp",
+        ".restore-1/library.sqlite3-shm.tmp",
+        "library.sqlite3",
+        "library.sqlite3-wal",
+        "library.sqlite3-shm",
+        ".restore-pending",
     ] {
+        let live = tempfile::tempdir().unwrap();
+        let root = live.path();
         let path = root.join(name);
-        let missing = || Err(io::ErrorKind::NotFound.into());
-        assert_eq!(
-            fingerprint_file(root, &path, true, missing(), || {
-                Ok([Ok(OsString::from("library.sqlite3"))])
-            })
-            .unwrap(),
-            None,
-            "{name}"
-        );
-        assert_eq!(
-            fingerprint_file(root, &path, true, missing(), || {
-                Ok([Ok(OsString::from(listed_name))])
-            })
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::NotFound,
-            "{name}"
-        );
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"stable").unwrap();
+        let error = fingerprint_tree(root, |entry| {
+            let kind = fingerprint_entry_type(entry)?;
+            if entry.path() == path {
+                fs::remove_file(&path)?;
+            }
+            Ok(kind)
+        })
+        .unwrap_err();
+        assert_eq!(error.relative, Path::new(name));
+        assert_eq!(error.operation, "read");
+        assert_eq!(error.error.kind(), io::ErrorKind::NotFound);
     }
 }
 
 #[test]
-fn fingerprint_rejects_other_read_errors_and_ineligible_paths() {
-    use io::ErrorKind::{NotFound, PermissionDenied};
-
-    let root = Path::new("live");
-    for (name, windows, kind) in [
-        ("library.sqlite3-wal.tmp", true, PermissionDenied),
-        ("library.sqlite3-wal.tmp", false, NotFound),
-        ("library.sqlite3-shm.tmp", false, NotFound),
-        ("unrelated.tmp", true, NotFound),
-        ("copy-library.sqlite3-wal.tmp", true, NotFound),
-        ("library.sqlite3-shm.tmp.old", true, NotFound),
-        (".previous-1/library.sqlite3-wal.tmp", true, NotFound),
-        (".restore-1/library.sqlite3-shm.tmp", true, NotFound),
-        ("library.sqlite3", true, NotFound),
-        ("library.sqlite3-wal", true, NotFound),
-        ("library.sqlite3-shm", true, NotFound),
-        (".restore-pending", true, NotFound),
-    ] {
-        let result = fingerprint_file(
-            root,
-            &root.join(name),
-            windows,
-            Err(kind.into()),
-            || -> io::Result<Vec<io::Result<OsString>>> {
-                panic!("Unexpected re-enumeration for {name}")
-            },
-        );
-        assert_eq!(result.unwrap_err().kind(), kind, "{name}");
+fn fingerprint_guards_block_scratch_files_and_preserve_both_renames() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let previous = root.join(".previous-control");
+    fs::create_dir(&previous).unwrap();
+    for name in SIDECAR_GUARDS {
+        reserve_name(root, name).unwrap();
     }
+    reserve_previous_name(root).unwrap();
+    let db = root.join("library.sqlite3");
+    let moved = previous.join("library.sqlite3");
+    fs::write(&db, b"original database").unwrap();
+    let before = tree(root);
+    assert_guarded_baseline(&before);
+    fs::rename(&db, &moved).unwrap();
+    fs::rename(&moved, &db).unwrap();
+
+    let guards = SIDECAR_GUARDS.map(|name| root.join(name));
+    for path in guards.into_iter().chain([previous.join(PREVIOUS_GUARD)]) {
+        assert!(fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .is_err());
+        assert_eq!(tree(root), before);
+        let sentinel = path.join("sentinel");
+        fs::write(&sentinel, b"changed").unwrap();
+        assert_ne!(tree(root), before);
+        fs::write(&sentinel, SENTINEL).unwrap();
+        fs::rename(&sentinel, path.join("moved")).unwrap();
+        assert_ne!(tree(root), before);
+        fs::rename(path.join("moved"), &sentinel).unwrap();
+    }
+    assert_eq!(tree(root), before);
 }
 
 #[test]
-fn fingerprint_requires_complete_fresh_enumeration() {
-    let root = Path::new("live");
-    let path = root.join("library.sqlite3-wal.tmp");
-    let missing = || Err(io::ErrorKind::NotFound.into());
-    let listing_error = io::ErrorKind::PermissionDenied;
-    let open_error = fingerprint_file(root, &path, true, missing(), || {
-        Err::<Vec<io::Result<OsString>>, _>(listing_error.into())
-    });
-    assert_eq!(open_error.unwrap_err().kind(), listing_error);
-    let iteration_error = fingerprint_file(root, &path, true, missing(), || {
-        Ok([
-            Ok(OsString::from("library.sqlite3")),
-            Err(listing_error.into()),
-        ])
-    });
-    assert_eq!(iteration_error.unwrap_err().kind(), listing_error);
+fn fingerprint_guards_never_replace_existing_evidence() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    assert!(reserve_previous_name(root).is_err());
+    let previous = root.join(".previous-control");
+    fs::create_dir(&previous).unwrap();
+    fs::write(previous.join(PREVIOUS_GUARD), b"evidence").unwrap();
+    for name in SIDECAR_GUARDS {
+        fs::write(root.join(name), b"evidence").unwrap();
+    }
+    let before = tree(root);
+    assert!(reserve_previous_name(root).is_err());
+    for name in SIDECAR_GUARDS {
+        assert!(reserve_name(root, name).is_err());
+    }
+    assert_eq!(tree(root), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn fingerprint_propagates_unreadable_file_errors() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    for name in ["library.sqlite3-wal.tmp", "library.sqlite3"] {
+        let path = root.join(name);
+        fs::write(&path, b"evidence").unwrap();
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let error = fingerprint_tree(root, fingerprint_entry_type).unwrap_err();
+        assert_eq!(error.relative, Path::new(name));
+        assert_eq!(error.operation, "read");
+        assert_eq!(
+            error.error.raw_os_error(),
+            fs::read(&path).unwrap_err().raw_os_error()
+        );
+    }
 }
 
 #[test]
@@ -656,7 +720,11 @@ fn fingerprint_compares_readable_temporary_and_recovery_artifacts() {
     ] {
         fs::create_dir(root.join(path)).unwrap();
     }
-    let temporary = ["library.sqlite3-wal.tmp", "library.sqlite3-shm.tmp"];
+    let temporary = [
+        "library.sqlite3-wal.tmp",
+        "library.sqlite3-shm.tmp",
+        ".previous-1/LIBRARY.SQLITE3.tmp",
+    ];
     let stable = [
         "library.sqlite3",
         "library.sqlite3-wal",
@@ -671,9 +739,16 @@ fn fingerprint_compares_readable_temporary_and_recovery_artifacts() {
     for path in temporary.into_iter().chain(stable) {
         fs::write(root.join(path), b"original").unwrap();
     }
+    let empty = root.join("empty");
+    fs::create_dir(&empty).unwrap();
     let original = tree(root);
+    fs::remove_dir(&empty).unwrap();
+    fs::write(&empty, b"").unwrap();
+    assert_ne!(tree(root), original, "entry type changed");
+    fs::remove_file(&empty).unwrap();
+    fs::create_dir(&empty).unwrap();
     for path in temporary {
-        assert_eq!(original[Path::new(path)], b"original", "{path}");
+        assert_eq!(original[Path::new(path)].1, b"original", "{path}");
         fs::remove_file(root.join(path)).unwrap();
         assert_ne!(tree(root), original, "{path} disappeared");
         fs::write(root.join(path), b"original").unwrap();
@@ -768,7 +843,7 @@ fn all_safe_rollback_steps_continue_after_multiple_failures() {
     let source = seed(&dir.path().join("source"), "incoming");
     let archive = dir.path().join("input.zip");
     source.backup(&archive).unwrap();
-    let live = seed(&dir.path().join("live"), "original");
+    let live = seed_fingerprinted_live(&dir.path().join("live"));
     FAILURES.with(|f| {
         *f.borrow_mut() = vec![
             "install:attachments".into(),
@@ -1056,7 +1131,7 @@ fn failed_original_db_undo_keeps_synthetic_sidecar_bytes_beside_it() {
     let archive = dir.path().join("input.zip");
     source.backup(&archive).unwrap();
     let root = dir.path().join("live");
-    drop(seed(&root, "original"));
+    drop(seed_fingerprinted_live(&root));
     let status = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

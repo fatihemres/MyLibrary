@@ -1,5 +1,13 @@
 # MyLibrary — Project Status
 
+## Windows recovery fingerprint reinvestigation — 2026-12-18
+
+[Issue #64](https://github.com/fatihemres/MyLibrary/issues/64) remains open. The second full Rust run on local candidate `119be14` failed before either startup. The preserved fixture still matches its 39-entry manifest. The later rescue of a copy does not change that failed result.
+
+On `test/recovery-fingerprint-reliability-20261130`, the revised Windows fixture reserves three observed scratch paths with nonempty directories. The [test walker](src-tauri/src/backup_recovery_tests.rs) now rejects every failed file read and compares entry types as well as paths and bytes. Controlled experiments reproduced the race without identifying its producer. [Verification](VERIFICATION.md) separates those findings from the exact-commit gate.
+
+Canonical `v2` remains `4a1296652f32f8fbbcc344016070626c30a7fadf`. This work is local. Independent review and separate PO authorization are required before publication. [Collections #33](https://github.com/fatihemres/MyLibrary/issues/33) remains blocked pending resolution of #64.
+
 ## Windows recovery fingerprint candidate — 2026-11-30
 
 Canonical `v2` is `4a1296652f32f8fbbcc344016070626c30a7fadf` after [PR #63](https://github.com/fatihemres/MyLibrary/pull/63). [Final push CodeQL](https://github.com/fatihemres/MyLibrary/actions/runs/45414127982) passed 3/3. The separate Advanced Security success belongs to the PR.
